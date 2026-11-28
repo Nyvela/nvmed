@@ -22,7 +22,11 @@ uint64_t nvme_read64(volatile void* base, uint32_t offset) {
 }
 
 uint64_t nvme_submit(nvme_queue_t *queue, const nvme_sqe_t* cmd) {
+  umemcpy(&queue->sq[queue->sq_tail], cmd, sizeof(*cmd));
 
+  queue->sq_tail = (queue->sq_tail + 1) % NVME_ADMIN_QUEUE_SIZE;
+  
+  nvme_write32((void*)USER_MMIO_MIN, NVME_REG_DBS, queue->sq_tail);
 }
 
 void _start(void) {
@@ -211,12 +215,8 @@ void _start(void) {
 
   cmd.cdw10 = 1; // Identify Controller
   
-  umemcpy(&admin_q.sq[admin_q.sq_tail], &cmd, sizeof(cmd));
-
-  admin_q.sq_tail = (admin_q.sq_tail + 1) % NVME_ADMIN_QUEUE_SIZE;
-  
-  nvme_write32((void*)USER_MMIO_MIN, NVME_REG_DBS, admin_q.sq_tail);
-  
+  nvme_submit(&admin_q, &cmd);
+   
   char db_msg[] = "NVMED: Rang doorbell...\n";
   sys_write(1, db_msg, sizeof(db_msg) - 1);
 
