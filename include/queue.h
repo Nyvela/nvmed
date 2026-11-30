@@ -33,6 +33,12 @@ typedef struct nvme_cqe {
   uint16_t status;
 } nvme_cqe_t;
 
+typedef struct nvme_cmd_ctx {
+  uint64_t buffer_virt, buffer_phys;
+  uint16_t sq_index;
+  bool active;
+} nvme_cmd_ctx_t;
+
 typedef struct nvme_queue {
   nvme_sqe_t* sq;
   nvme_cqe_t* cq;
@@ -45,6 +51,8 @@ typedef struct nvme_queue {
 
   uint32_t sq_doorbell;
   uint32_t cq_doorbell;
+
+  nvme_cmd_ctx_t pending[NVME_ADMIN_QUEUE_SIZE];
 } nvme_queue_t;
 
 _Static_assert(sizeof(nvme_sqe_t) == 64, "nvme_sqe_t must be 64 bytes");

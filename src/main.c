@@ -29,6 +29,48 @@ uint64_t nvme_submit(nvme_queue_t *queue, const nvme_sqe_t* cmd) {
   nvme_write32((void*)USER_MMIO_MIN, NVME_REG_DBS, queue->sq_tail);
 }
 
+uint8_t* nvme_poll(nvme_queue_t *queue) {
+  volatile nvme_cqe_t *cqe = &queue->cq[queue->cq_head];
+  
+  while ((cqe->status & 1u) != queue->cq_phase) {
+    __asm__ volatile ("pause");
+  }
+
+  uint16_t status = cqe->status >> 1;
+
+  if (status != 0) {
+    // TODO: cleanup
+    return NULL;
+  }
+
+  queue->sq_head = cqe->sq_head;
+  queue->cq_head++;
+
+  if (queue->cq_head == NVME_ADMIN_QUEUE_SIZE) {
+    queue->cq_head = 0;
+    queue->cq_phase ^= 1;
+  }
+
+  uint64_t cap = nvme_read64((void*)USER_MMIO_MIN, NVME_REG_CAP);
+  uint32_t dstrd = (cap >> 32) & 0xF;
+  uint32_t db_stride = 4u << dstrd;
+
+  nvme_write32((void*)USER_MMIO_MIN, NVME_REG_DBS + db_stride, queue->cq_head);
+ 
+  return (uint8_t*)queue->pending[cqe->cmdid].buffer_virt;
+}
+
+int32_t nvme_alloc_cid(nvme_queue_t* queue) {
+  for (uint32_t i = 0; i < NVME_ADMIN_QUEUE_SIZE; i++) {
+    if (!queue->pending[i].active) {
+      queue->pending[i].active = true;
+      return i;
+    }
+  }
+
+  return -1;
+}
+
 void _start(void) {
   uint64_t npcid_tid = 0;
 
@@ -139,6 +181,7 @@ void _start(void) {
   sys_write(1, disabled_msg, sizeof(disabled_msg) - 1);
   
   nvme_queue_t admin_q = {0};
+  umemset(admin_q.pending, 0, NVME_ADMIN_QUEUE_SIZE * sizeof(nvme_cmd_ctx_t));
   admin_q.cq_phase = 1;
 
   // TODO: 1 page / queue is overkill, but I am too lazy to add dma_alloc for now
@@ -195,8 +238,17 @@ void _start(void) {
   sys_write(1, cc_msg, sizeof(cc_msg) - 1);
   
   nvme_sqe_t cmd = {0};
+  
+  int32_t cid = nvme_alloc_cid(&admin_q);
 
-  cmd.cdw0 = 0x06 | (1u << 16);
+  if (cid == -1) {
+    char msg[] = "NVMED: Failed to allocate CID for Identify command.\n";
+    sys_write(1, msg, sizeof(msg) - 1);
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  cmd.cdw0 = 0x06 | ((uint32_t)cid << 16);
   cmd.nsid = 0;
  
   uint64_t cmd_prp1_phys;
@@ -210,44 +262,37 @@ void _start(void) {
   }
 
   cmd.prp1 = cmd_prp1_phys;
-
   cmd.prp2 = 0;
 
   cmd.cdw10 = 1; // Identify Controller
   
+  admin_q.pending[cid].buffer_virt = cmd_prp1_virt;
+  admin_q.pending[cid].buffer_phys = cmd_prp1_phys;
+  admin_q.pending[cid].sq_index = admin_q.sq_tail;
+  admin_q.pending[cid].active = true;
+
   nvme_submit(&admin_q, &cmd);
    
   char db_msg[] = "NVMED: Rang doorbell...\n";
   sys_write(1, db_msg, sizeof(db_msg) - 1);
 
-  volatile nvme_cqe_t *cqe = &admin_q.cq[admin_q.cq_head];
-  
-  while ((cqe->status & 1u) != admin_q.cq_phase) {
-    __asm__ volatile ("pause");
-  }
+  uint8_t* identify = nvme_poll(&admin_q);
 
-  uint16_t status = cqe->status >> 1;
-
-  if (status != 0) {
-    char msg[] = "NVMED: Identify command failed.\n";
+  if (!identify) {
+    char msg[] = "NVMED: Failed to execute Identify command.\n";
     sys_write(1, msg, sizeof(msg) - 1);
     // TODO: cleanup
     sys_exit(1);
   }
 
-  char resp_received_msg[] = "NVMED: Identify command response received.\n";
-  sys_write(1, resp_received_msg, sizeof(resp_received_msg) - 1);
-  
-  uint8_t* identify = (uint8_t*)cmd_prp1_virt;
-
   char serial[21] = {0};
   char model[41] = {0};
   char firmware[9] = {0};
-
+  
   umemcpy(serial, identify + 4, 20);
   umemcpy(model, identify + 24, 40);
   umemcpy(firmware, identify + 64, 8);
-
+  
   sys_write(1, "NVMED: Serial: ", 15);
   sys_write(1, serial, 20);
   sys_write(1, "\n", 1);
@@ -259,20 +304,6 @@ void _start(void) {
   sys_write(1, "NVMED: Firmware: ", 17);
   sys_write(1, firmware, 8);
   sys_write(1, "\n", 1);
-
-  admin_q.sq_head = cqe->sq_head;
-  admin_q.cq_head++;
-
-  if (admin_q.cq_head == NVME_ADMIN_QUEUE_SIZE) {
-    admin_q.cq_head = 0;
-    admin_q.cq_phase ^= 1;
-  }
-
-  uint64_t cap = nvme_read64((void*)USER_MMIO_MIN, NVME_REG_CAP);
-  uint32_t dstrd = (cap >> 32) & 0xF;
-  uint32_t db_stride = 4u << dstrd;
-
-  nvme_write32((void*)USER_MMIO_MIN, NVME_REG_DBS + db_stride, admin_q.cq_head);
 
   sys_exit(0);
 }
