@@ -305,5 +305,101 @@ void _start(void) {
   sys_write(1, firmware, 8);
   sys_write(1, "\n", 1);
 
+  nvme_sqe_t n_cmd = {0};
+    
+  int32_t n_cid = nvme_alloc_cid(&admin_q);
+
+  if (n_cid == -1) {
+    char msg[] = "NVMED: Failed to allocate CID for Identify Namespace command.\n";
+    sys_write(1, msg, sizeof(msg) - 1);
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  n_cmd.cdw0 = 0x06 | ((uint32_t)n_cid << 16);
+  n_cmd.nsid = 1;
+  
+  uint64_t n_cmd_prp1_phys;
+  uint64_t n_cmd_prp1_virt = sys_dma_alloc_page(&n_cmd_prp1_phys);
+  
+  if (!n_cmd_prp1_virt) {
+    char msg[] = "NVMED: Failed to allocate buffer for Identify Namespace command.\n";
+    sys_write(1, msg, sizeof(msg) - 1);
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  n_cmd.prp1 = n_cmd_prp1_phys;
+  n_cmd.cdw10 = 0; // Identify Namespace
+  
+  admin_q.pending[n_cid].buffer_virt = n_cmd_prp1_virt;
+  admin_q.pending[n_cid].buffer_phys = n_cmd_prp1_phys;
+  admin_q.pending[n_cid].sq_index = admin_q.sq_tail;
+  admin_q.pending[n_cid].active = true;
+
+  nvme_submit(&admin_q, &n_cmd);
+  int8_t* namespace = nvme_poll(&admin_q);
+
+  if (!namespace) {
+    char msg[] = "NVMED: Failed to execute Identify Namespace command.\n";
+    sys_write(1, msg, sizeof(msg) - 1);
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  uint64_t nsze;
+  uint64_t ncap;
+  uint64_t nuse;
+
+  umemcpy(&nsze, namespace + 0, 8);
+  umemcpy(&ncap, namespace + 8, 8);
+  umemcpy(&nuse, namespace + 16, 8);
+
+  uint8_t nlbaf = namespace[25] + 1;
+  uint8_t flbas = namespace[26] & 0xF;
+
+  uint8_t lbads = namespace[128 + flbas * 4 + 2];
+
+  uint64_t block_size = 1ULL << lbads;
+  uint64_t capacity = ncap * block_size;
+
+  char buf[32];
+  uint64_t len;
+
+  sys_write(1, "NVMED: Namespace size: ", 23);
+  len = uitoa(nsze, buf, sizeof(buf));
+  sys_write(1, buf, len);
+  sys_write(1, " blocks\n", 8);
+
+  sys_write(1, "NVMED: Namespace capacity: ", 27);
+  len = uitoa(ncap, buf, sizeof(buf));
+  sys_write(1, buf, len);
+  sys_write(1, " blocks\n", 8);
+
+  sys_write(1, "NVMED: Namespace utilization: ", 30);
+  len = uitoa(nuse, buf, sizeof(buf));
+  sys_write(1, buf, len);
+  sys_write(1, " blocks\n", 8);
+
+  sys_write(1, "NVMED: LBA formats: ", 20);
+  len = uitoa(nlbaf, buf, sizeof(buf));
+  sys_write(1, buf, len);
+  sys_write(1, "\n", 1);
+
+  sys_write(1, "NVMED: Active LBA format: ", 25);
+  len = uitoa(flbas, buf, sizeof(buf));
+  sys_write(1, buf, len);
+  sys_write(1, "\n", 1);
+
+  sys_write(1, "NVMED: Block size: ", 19);
+  len = uitoa(block_size, buf, sizeof(buf));
+  sys_write(1, buf, len);
+  sys_write(1, " bytes\n", 7);
+
+  sys_write(1, "NVMED: Total capacity: ", 23);
+  len = uitoa(capacity, buf, sizeof(buf));
+  sys_write(1, buf, len);
+  sys_write(1, " bytes\n", 7);
+
   sys_exit(0);
 }
