@@ -29,21 +29,24 @@ void nvme_submit(nvme_queue_t *queue, const nvme_sqe_t* cmd) {
   nvme_write32((void*)USER_MMIO_MIN, NVME_REG_DBS, queue->sq_tail);
 }
 
-uint8_t* nvme_poll(nvme_queue_t *queue) {
+bool nvme_poll(nvme_queue_t *queue, nvme_cqe_t* result, uint8_t** buffer) {
   volatile nvme_cqe_t *cqe = &queue->cq[queue->cq_head];
   
   while ((cqe->status & 1u) != queue->cq_phase) {
     __asm__ volatile ("pause");
   }
 
-  uint16_t status = cqe->status >> 1;
+  *result = *cqe;
+
+  uint16_t status = (result->status >> 1) & 0x7FF;
 
   if (status != 0) {
+    uprintf("NVMED: Command Failed - SCT=%d, SC=%d\n", (result->status >> 1) & 0xFF, (result->status >> 9) & 0x7);
     // TODO: cleanup
-    return NULL;
+    return false;
   }
 
-  queue->sq_head = cqe->sq_head;
+  queue->sq_head = result->sq_head;
   queue->cq_head++;
 
   if (queue->cq_head == NVME_ADMIN_QUEUE_SIZE) {
@@ -57,7 +60,8 @@ uint8_t* nvme_poll(nvme_queue_t *queue) {
 
   nvme_write32((void*)USER_MMIO_MIN, NVME_REG_DBS + db_stride, queue->cq_head);
  
-  return (uint8_t*)queue->pending[cqe->cmdid].buffer_virt;
+  *buffer = (uint8_t*)queue->pending[result->cmdid].buffer_virt;
+  return true;
 }
 
 int32_t nvme_alloc_cid(nvme_queue_t* queue) {
@@ -261,10 +265,11 @@ void _start(void) {
   nvme_submit(&admin_q, &cmd);
    
   uprintf("NVMED: Rang doorbell...\n");
+  
+  nvme_cqe_t i_cqe;
+  uint8_t* identify;
 
-  uint8_t* identify = nvme_poll(&admin_q);
-
-  if (!identify) {
+  if (!nvme_poll(&admin_q, &i_cqe, &identify)) {
     uprintf("NVMED: Failed to execute Identify command.\n");
     // TODO: cleanup
     sys_exit(1);
@@ -313,9 +318,10 @@ void _start(void) {
   admin_q.pending[n_cid].active = true;
 
   nvme_submit(&admin_q, &n_cmd);
-  uint8_t* namespace = nvme_poll(&admin_q);
+  nvme_cqe_t n_cqe;
+  uint8_t* namespace;
 
-  if (!namespace) {
+  if (!nvme_poll(&admin_q, &n_cqe, &namespace)) {
     uprintf("NVMED: Failed to execute Identify Namespace command.\n");
     // TODO: cleanup
     sys_exit(1);
@@ -344,6 +350,35 @@ void _start(void) {
   uprintf("NVMED: Active LBA format: %d\n", flbas);
   uprintf("NVMED: Block size: %d bytes\n", block_size);
   uprintf("NVMED: Total capacity: %d bytes\n", capacity);
+  
+  nvme_sqe_t sf_cmd = {0};
+  
+  int32_t sf_cid = nvme_alloc_cid(&admin_q);
+
+  if (sf_cid == -1) {
+    uprintf("NVMED: Failed to allocate CID for Set Features command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  sf_cmd.cdw0 = 0x09 | ((uint32_t)sf_cid << 16);
+  sf_cmd.cdw10 = 0x07;
+  sf_cmd.cdw11 = 0;
+
+  admin_q.pending[sf_cid].sq_index = admin_q.sq_tail;
+  nvme_submit(&admin_q, &sf_cmd);
+
+  nvme_cqe_t sf_cqe;
+  uint8_t* sf_buf; // NULL
+
+  if (!nvme_poll(&admin_q, &sf_cqe, &sf_buf)) {
+    uprintf("NVMED: Failed to execute Set Features command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  uprintf("NVMED: Allocated SQs: %d\n", (sf_cqe.command_specific & 0xFFFF) + 1);
+  uprintf("NVMED: Allocated CQs: %d\n", (sf_cqe.command_specific >> 16) + 1);
 
   sys_exit(0);
 }
