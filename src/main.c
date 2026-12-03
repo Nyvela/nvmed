@@ -6,6 +6,7 @@
 
 static nvme_queue_t admin_q;
 static nvme_queue_t io_q;
+static nvme_namespace_t ns;
 
 void nvme_write32(volatile void* base, uint32_t offset, uint32_t value) {
   *(volatile uint32_t*)((uintptr_t)base + offset) = value; 
@@ -15,11 +16,12 @@ uint32_t nvme_read32(volatile void* base, uint32_t offset) {
   return *(volatile uint32_t*)((uintptr_t)base + offset);
 }
 
-
+// reg write
 void nvme_write64(volatile void* base, uint32_t offset, uint64_t value) {
   *(volatile uint64_t*)((uintptr_t)base + offset) = value; 
 }
 
+// reg read
 uint64_t nvme_read64(volatile void* base, uint32_t offset) {
   return *(volatile uint64_t*)((uintptr_t)base + offset);
 }
@@ -74,7 +76,58 @@ int32_t nvme_alloc_cid(nvme_queue_t* queue) {
   return -1;
 }
 
+bool nvme_block_read(void* buffer, uint64_t lba) {
+  if (lba >= ns.block_count)
+    return false;
+
+  nvme_sqe_t cmd = {0};
+
+  int32_t cid = nvme_alloc_cid(&io_q);
+
+  if (cid == -1) {
+    uprintf("NVMED: Failed to allocate CID for Read command.\n");
+    return false;
+  }
+
+  uint64_t page = sys_dma_alloc_page(&cmd.prp1);
+
+  if (!page) {
+    uprintf("NVMED: Failed to allocate DMA-accessible buffer for Read command.\n");
+    return false;
+  }
+
+  cmd.cdw0 = 0x02 | ((uint32_t)cid << 16);
+  cmd.nsid = 1;
+
+  cmd.cdw10 = (uint32_t)lba; // LBA, lower 32 bits
+  cmd.cdw11 = (uint32_t)(lba >> 32); // LBA, upper 32 bits
+  cmd.cdw12 = 0; // one block
+
+  io_q.pending[cid].buffer_virt = page;
+  io_q.pending[cid].buffer_phys = cmd.prp1;
+  io_q.pending[cid].sq_index = io_q.sq_tail;
+  io_q.pending[cid].active = true;
+
+  nvme_submit(&io_q, &cmd);
+
+  nvme_cqe_t cqe;
+  uint8_t *buf;
+
+  if (!nvme_poll(&io_q, &cqe, &buf)) {
+    uprintf("NVMED: Failed to execute Read command.\n");
+    sys_dma_free_page((void*)page);
+    return false;
+  }
+
+  umemcpy(buffer, buf, ns.block_size);
+  sys_dma_free_page((void*)page);
+
+  return true;
+}
+
 void _start(void) {
+  malloc_init();
+
   uint64_t npcid_tid = 0;
 
   ipc_nyvd_query_t npcid_tid_q = (ipc_nyvd_query_t){
@@ -341,6 +394,8 @@ void _start(void) {
   umemcpy(&ncap, namespace + 8, 8);
   umemcpy(&nuse, namespace + 16, 8);
 
+  ns.nsid = 1;
+
   uint8_t nlbaf = namespace[25] + 1;
   uint8_t flbas = namespace[26] & 0xF;
 
@@ -348,6 +403,9 @@ void _start(void) {
 
   uint64_t block_size = 1ULL << lbads;
   uint64_t capacity = ncap * block_size;
+  
+  ns.block_count = nsze;
+  ns.block_size = block_size;
 
   uprintf("NVMED: Namespace size: %d blocks\n", nsze);
   uprintf("NVMED: Namespace capacity: %d blocks\n", ncap);
@@ -482,48 +540,21 @@ void _start(void) {
   io_q.sq_doorbell = NVME_REG_DBS + (2 * io_q.qid) * db_stride;
   io_q.cq_doorbell = NVME_REG_DBS + (2 * io_q.qid + 1) * db_stride;
   
-  nvme_sqe_t read_cmd = {0};
+  uint64_t* buf = malloc(ns.block_size);
 
-  int32_t read_cid = nvme_alloc_cid(&io_q);
-
-  if (read_cid == -1) {
-    uprintf("NVMED: Failed to allocate CID for Read command.\n");
+  if (!buf) {
+    uprintf("NVMED: Failed to allocate buffer for block read.\n");
     // TODO: cleanup
     sys_exit(1);
   }
 
-  uint64_t page = sys_dma_alloc_page(&read_cmd.prp1);
-
-  if (!page) {
-    uprintf("NVMED: Failed to allocate page for Read Command.\n");
+  if (!nvme_block_read(buf, 0)) {
+    uprintf("NVMED: Failed to read first block.\n");
     // TODO: cleanup
     sys_exit(1);
   }
 
-  read_cmd.cdw0 = 0x02 | ((uint32_t)read_cid << 16);
-  read_cmd.nsid = 1;
-
-  read_cmd.cdw10 = 0; // LBA, lower 32 bits
-  read_cmd.cdw11 = 0; // LBA, upper 32 bits
-  read_cmd.cdw12 = 0; // one block
-
-  io_q.pending[read_cid].buffer_virt = page;
-  io_q.pending[read_cid].buffer_phys = read_cmd.prp1;
-  io_q.pending[read_cid].sq_index = io_q.sq_tail;
-  io_q.pending[read_cid].active = true;
-
-  nvme_submit(&io_q, &read_cmd);
-
-  nvme_cqe_t read_cqe;
-  uint8_t *read_buf;
-
-  if (!nvme_poll(&io_q, &read_cqe, &read_buf)) {
-    uprintf("NVMED: Failed to execute Read command.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-  
-  uprintf("NVMED: First 8 bytes of first block: %d\n", *((uint64_t*)read_buf));
+  uprintf("NVMED: First 8 bytes of first block: %d\n", *buf);
 
   sys_exit(0);
 }

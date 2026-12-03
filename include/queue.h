@@ -55,6 +55,12 @@ typedef struct nvme_queue {
   nvme_cmd_ctx_t pending[NVME_ADMIN_QUEUE_SIZE];
 } nvme_queue_t;
 
+typedef struct nvme_namespace {
+  uint32_t nsid;
+  uint64_t block_count;
+  uint64_t block_size;
+} nvme_namespace_t;
+
 _Static_assert(sizeof(nvme_sqe_t) == 64, "nvme_sqe_t must be 64 bytes");
 _Static_assert(sizeof(nvme_cqe_t) == 16, "nvme_cqe_t must be 16 bytes");
 
