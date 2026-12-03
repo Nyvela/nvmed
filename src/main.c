@@ -4,6 +4,9 @@
 
 #include "../include/queue.h"
 
+static nvme_queue_t admin_q;
+static nvme_queue_t io_q;
+
 void nvme_write32(volatile void* base, uint32_t offset, uint32_t value) {
   *(volatile uint32_t*)((uintptr_t)base + offset) = value; 
 }
@@ -24,9 +27,9 @@ uint64_t nvme_read64(volatile void* base, uint32_t offset) {
 void nvme_submit(nvme_queue_t *queue, const nvme_sqe_t* cmd) {
   umemcpy(&queue->sq[queue->sq_tail], cmd, sizeof(*cmd));
 
-  queue->sq_tail = (queue->sq_tail + 1) % NVME_ADMIN_QUEUE_SIZE;
+  queue->sq_tail = (queue->sq_tail + 1) % queue->size;
   
-  nvme_write32((void*)USER_MMIO_MIN, NVME_REG_DBS, queue->sq_tail);
+  nvme_write32((void*)USER_MMIO_MIN, queue->sq_doorbell, queue->sq_tail);
 }
 
 bool nvme_poll(nvme_queue_t *queue, nvme_cqe_t* result, uint8_t** buffer) {
@@ -49,16 +52,12 @@ bool nvme_poll(nvme_queue_t *queue, nvme_cqe_t* result, uint8_t** buffer) {
   queue->sq_head = result->sq_head;
   queue->cq_head++;
 
-  if (queue->cq_head == NVME_ADMIN_QUEUE_SIZE) {
+  if (queue->cq_head == queue->size) {
     queue->cq_head = 0;
     queue->cq_phase ^= 1;
   }
 
-  uint64_t cap = nvme_read64((void*)USER_MMIO_MIN, NVME_REG_CAP);
-  uint32_t dstrd = (cap >> 32) & 0xF;
-  uint32_t db_stride = 4u << dstrd;
-
-  nvme_write32((void*)USER_MMIO_MIN, NVME_REG_DBS + db_stride, queue->cq_head);
+  nvme_write32((void*)USER_MMIO_MIN, queue->cq_doorbell, queue->cq_head);
  
   *buffer = (uint8_t*)queue->pending[result->cmdid].buffer_virt;
   return true;
@@ -161,6 +160,10 @@ void _start(void) {
   volatile uint32_t *vs_reg = (volatile uint32_t*)(USER_MMIO_MIN + NVME_REG_VS);
   uint32_t ver = *vs_reg;
 
+  uint64_t cap = nvme_read64((void*)USER_MMIO_MIN, NVME_REG_CAP);
+  uint32_t dstrd = (cap >> 32) & 0xF;
+  uint32_t db_stride = 4u << dstrd;
+
   uprintf(
     "NVMED: NVMe Controller Version: %d.%d.%d\n", 
     ((ver >> 16) & 0xFFFF),
@@ -179,9 +182,12 @@ void _start(void) {
 
   uprintf("NVMED: disabled controller.\n");
   
-  nvme_queue_t admin_q = {0};
+  umemset(&admin_q, 0, sizeof(nvme_queue_t));
   umemset(admin_q.pending, 0, NVME_ADMIN_QUEUE_SIZE * sizeof(nvme_cmd_ctx_t));
+  admin_q.size = NVME_ADMIN_QUEUE_SIZE;
   admin_q.cq_phase = 1;
+  admin_q.sq_doorbell = NVME_REG_DBS;
+  admin_q.cq_doorbell = NVME_REG_DBS + db_stride;
 
   // TODO: 1 page / queue is overkill, but I am too lazy to add dma_alloc for now
   admin_q.sq = (nvme_sqe_t*)sys_dma_alloc_page(&admin_q.sq_phys);
@@ -366,6 +372,8 @@ void _start(void) {
   sf_cmd.cdw11 = 0;
 
   admin_q.pending[sf_cid].sq_index = admin_q.sq_tail;
+  admin_q.pending[sf_cid].active = true;
+
   nvme_submit(&admin_q, &sf_cmd);
 
   nvme_cqe_t sf_cqe;
@@ -379,6 +387,143 @@ void _start(void) {
 
   uprintf("NVMED: Allocated SQs: %d\n", (sf_cqe.command_specific & 0xFFFF) + 1);
   uprintf("NVMED: Allocated CQs: %d\n", (sf_cqe.command_specific >> 16) + 1);
+
+  umemset(&io_q, 0, sizeof(nvme_queue_t));
+  
+  io_q.qid = 1;
+  io_q.size = 64;
+  io_q.cq_phase = 1;
+
+  io_q.sq = (nvme_sqe_t*)sys_dma_alloc_page(&io_q.sq_phys);
+
+  if (!io_q.sq) {
+    uprintf("NVMED: Failed to allocate I/O Submission Queue.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  io_q.cq = (nvme_cqe_t*)sys_dma_alloc_page(&io_q.cq_phys);
+
+  if (!io_q.cq) {
+    uprintf("NVMED: Failed to allocate I/O Completition Queue.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  umemset(io_q.sq, 0, 0x1000);
+  umemset(io_q.cq, 0, 0x1000);
+
+  nvme_sqe_t icq_cmd = {0};
+  
+  int32_t icq_cid = nvme_alloc_cid(&admin_q);
+
+  if (icq_cid == -1) {
+    uprintf("NVMED: Failed to allocate CID for Create I/O Completition Queue command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  icq_cmd.cdw0 = 0x05 | ((uint32_t)icq_cid << 16);
+  icq_cmd.prp1 = io_q.cq_phys;
+  icq_cmd.cdw10 = io_q.qid | ((uint32_t)(io_q.size - 1) << 16);
+  icq_cmd.cdw11 = 1;
+  
+  admin_q.pending[icq_cid].buffer_phys = icq_cmd.prp1;
+  admin_q.pending[icq_cid].buffer_virt = (uint64_t)io_q.cq;
+  admin_q.pending[icq_cid].sq_index = admin_q.sq_tail;
+  admin_q.pending[icq_cid].active = true;
+
+  nvme_submit(&admin_q, &icq_cmd);
+  
+  nvme_cqe_t icq_cqe;
+  uint8_t *icq_buffer;
+
+  if (!nvme_poll(&admin_q, &icq_cqe, &icq_buffer)) {
+    uprintf("NVMED: Failed to execute Create I/O Completition Queue command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  uprintf("NVMED: Created I/O Completition Queue.\n");
+   
+  nvme_sqe_t isq_cmd = {0};
+  
+  int32_t isq_cid = nvme_alloc_cid(&admin_q);
+
+  if (isq_cid == -1) {
+    uprintf("NVMED: Failed to allocate CID for Create I/O Submission Queue command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  isq_cmd.cdw0 = 0x01 | ((uint32_t)isq_cid << 16);
+  isq_cmd.prp1 = io_q.sq_phys;
+  isq_cmd.cdw10 = io_q.qid | ((uint32_t)(io_q.size - 1) << 16);
+  isq_cmd.cdw11 = 1 | ((uint32_t)io_q.qid << 16);
+  
+  admin_q.pending[isq_cid].buffer_phys = isq_cmd.prp1;
+  admin_q.pending[isq_cid].buffer_virt = (uint64_t)io_q.cq;
+  admin_q.pending[isq_cid].sq_index = admin_q.sq_tail;
+  admin_q.pending[isq_cid].active = true;
+
+  nvme_submit(&admin_q, &isq_cmd);
+  
+  nvme_cqe_t isq_cqe;
+  uint8_t *isq_buffer;
+
+  if (!nvme_poll(&admin_q, &isq_cqe, &isq_buffer)) {
+    uprintf("NVMED: Failed to execute Create I/O Submission Queue command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  uprintf("NVMED: Created I/O Submission Queue.\n");
+ 
+  io_q.sq_doorbell = NVME_REG_DBS + (2 * io_q.qid) * db_stride;
+  io_q.cq_doorbell = NVME_REG_DBS + (2 * io_q.qid + 1) * db_stride;
+  
+  nvme_sqe_t read_cmd = {0};
+
+  int32_t read_cid = nvme_alloc_cid(&io_q);
+
+  if (read_cid == -1) {
+    uprintf("NVMED: Failed to allocate CID for Read command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  uint64_t page = sys_dma_alloc_page(&read_cmd.prp1);
+
+  if (!page) {
+    uprintf("NVMED: Failed to allocate page for Read Command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  read_cmd.cdw0 = 0x02 | ((uint32_t)read_cid << 16);
+  read_cmd.nsid = 1;
+
+  read_cmd.cdw10 = 0; // LBA, lower 32 bits
+  read_cmd.cdw11 = 0; // LBA, upper 32 bits
+  read_cmd.cdw12 = 0; // one block
+
+  io_q.pending[read_cid].buffer_virt = page;
+  io_q.pending[read_cid].buffer_phys = read_cmd.prp1;
+  io_q.pending[read_cid].sq_index = io_q.sq_tail;
+  io_q.pending[read_cid].active = true;
+
+  nvme_submit(&io_q, &read_cmd);
+
+  nvme_cqe_t read_cqe;
+  uint8_t *read_buf;
+
+  if (!nvme_poll(&io_q, &read_cqe, &read_buf)) {
+    uprintf("NVMED: Failed to execute Read command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+  
+  uprintf("NVMED: First 8 bytes of first block: %d\n", *((uint64_t*)read_buf));
 
   sys_exit(0);
 }
