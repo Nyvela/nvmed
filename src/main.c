@@ -26,7 +26,21 @@ uint64_t nvme_read64(volatile void* base, uint32_t offset) {
   return *(volatile uint64_t*)((uintptr_t)base + offset);
 }
 
-void nvme_submit(nvme_queue_t *queue, const nvme_sqe_t* cmd) {
+bool nvme_submit(nvme_queue_t *queue, nvme_sqe_t* cmd, void* buffer_virt) { 
+  int32_t cid = nvme_alloc_cid(&admin_q);
+
+  if (cid == -1) {
+    uprintf("NVMED: Failed to allocate CID @ nvme_submit.\n");
+    return false;
+  }
+  
+  cmd->cdw0 = (cmd->cdw0 & 0xFFFF) | ((uint32_t)cid << 16);
+
+  queue->pending[cid].buffer_virt = buffer_virt;
+  queue->pending[cid].buffer_phys = cmd->prp1;
+  queue->pending[cid].sq_index = queue->sq_tail;
+  queue->pending[cid].active = true;
+  
   umemcpy(&queue->sq[queue->sq_tail], cmd, sizeof(*cmd));
 
   queue->sq_tail = (queue->sq_tail + 1) % queue->size;
@@ -102,13 +116,8 @@ bool nvme_block_read(void* buffer, uint64_t lba) {
   cmd.cdw10 = (uint32_t)lba; // LBA, lower 32 bits
   cmd.cdw11 = (uint32_t)(lba >> 32); // LBA, upper 32 bits
   cmd.cdw12 = 0; // one block
-
-  io_q.pending[cid].buffer_virt = page;
-  io_q.pending[cid].buffer_phys = cmd.prp1;
-  io_q.pending[cid].sq_index = io_q.sq_tail;
-  io_q.pending[cid].active = true;
-
-  nvme_submit(&io_q, &cmd);
+  
+  nvme_submit(&io_q, &cmd, (void*)page);
 
   nvme_cqe_t cqe;
   uint8_t *buf;
@@ -291,15 +300,7 @@ void _start(void) {
   
   nvme_sqe_t cmd = {0};
   
-  int32_t cid = nvme_alloc_cid(&admin_q);
-
-  if (cid == -1) {
-    uprintf("NVMED: Failed to allocate CID for Identify command.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-
-  cmd.cdw0 = 0x06 | ((uint32_t)cid << 16);
+  cmd.cdw0 = 0x06;
   cmd.nsid = 0;
  
   uint64_t cmd_prp1_phys;
@@ -316,12 +317,7 @@ void _start(void) {
 
   cmd.cdw10 = 1; // Identify Controller
   
-  admin_q.pending[cid].buffer_virt = cmd_prp1_virt;
-  admin_q.pending[cid].buffer_phys = cmd_prp1_phys;
-  admin_q.pending[cid].sq_index = admin_q.sq_tail;
-  admin_q.pending[cid].active = true;
-
-  nvme_submit(&admin_q, &cmd);
+  nvme_submit(&admin_q, &cmd, (void*)cmd_prp1_virt);
    
   uprintf("NVMED: Rang doorbell...\n");
   
@@ -345,18 +341,10 @@ void _start(void) {
   uprintf("NVMED: Serial: %s\n", serial);  
   uprintf("NVMED: Model: %s\n", model);
   uprintf("NVMED: Firmware: %s\n", firmware);
-
+  
   nvme_sqe_t n_cmd = {0};
     
-  int32_t n_cid = nvme_alloc_cid(&admin_q);
-
-  if (n_cid == -1) {
-    uprintf("NVMED: Failed to allocate CID for Identify Namespace command.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-
-  n_cmd.cdw0 = 0x06 | ((uint32_t)n_cid << 16);
+  n_cmd.cdw0 = 0x06;
   n_cmd.nsid = 1;
   
   uint64_t n_cmd_prp1_phys;
@@ -371,12 +359,7 @@ void _start(void) {
   n_cmd.prp1 = n_cmd_prp1_phys;
   n_cmd.cdw10 = 0; // Identify Namespace
   
-  admin_q.pending[n_cid].buffer_virt = n_cmd_prp1_virt;
-  admin_q.pending[n_cid].buffer_phys = n_cmd_prp1_phys;
-  admin_q.pending[n_cid].sq_index = admin_q.sq_tail;
-  admin_q.pending[n_cid].active = true;
-
-  nvme_submit(&admin_q, &n_cmd);
+  nvme_submit(&admin_q, &n_cmd, (void*)n_cmd_prp1_virt);
   nvme_cqe_t n_cqe;
   uint8_t* namespace;
 
@@ -417,22 +400,11 @@ void _start(void) {
   
   nvme_sqe_t sf_cmd = {0};
   
-  int32_t sf_cid = nvme_alloc_cid(&admin_q);
-
-  if (sf_cid == -1) {
-    uprintf("NVMED: Failed to allocate CID for Set Features command.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-
-  sf_cmd.cdw0 = 0x09 | ((uint32_t)sf_cid << 16);
+  sf_cmd.cdw0 = 0x09;
   sf_cmd.cdw10 = 0x07;
   sf_cmd.cdw11 = 0;
 
-  admin_q.pending[sf_cid].sq_index = admin_q.sq_tail;
-  admin_q.pending[sf_cid].active = true;
-
-  nvme_submit(&admin_q, &sf_cmd);
+  nvme_submit(&admin_q, &sf_cmd, NULL);
 
   nvme_cqe_t sf_cqe;
   uint8_t* sf_buf; // NULL
@@ -473,25 +445,12 @@ void _start(void) {
 
   nvme_sqe_t icq_cmd = {0};
   
-  int32_t icq_cid = nvme_alloc_cid(&admin_q);
-
-  if (icq_cid == -1) {
-    uprintf("NVMED: Failed to allocate CID for Create I/O Completition Queue command.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-
-  icq_cmd.cdw0 = 0x05 | ((uint32_t)icq_cid << 16);
+  icq_cmd.cdw0 = 0x05;
   icq_cmd.prp1 = io_q.cq_phys;
   icq_cmd.cdw10 = io_q.qid | ((uint32_t)(io_q.size - 1) << 16);
   icq_cmd.cdw11 = 1;
   
-  admin_q.pending[icq_cid].buffer_phys = icq_cmd.prp1;
-  admin_q.pending[icq_cid].buffer_virt = (uint64_t)io_q.cq;
-  admin_q.pending[icq_cid].sq_index = admin_q.sq_tail;
-  admin_q.pending[icq_cid].active = true;
-
-  nvme_submit(&admin_q, &icq_cmd);
+  nvme_submit(&admin_q, &icq_cmd, io_q.cq);
   
   nvme_cqe_t icq_cqe;
   uint8_t *icq_buffer;
@@ -506,25 +465,12 @@ void _start(void) {
    
   nvme_sqe_t isq_cmd = {0};
   
-  int32_t isq_cid = nvme_alloc_cid(&admin_q);
-
-  if (isq_cid == -1) {
-    uprintf("NVMED: Failed to allocate CID for Create I/O Submission Queue command.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-
-  isq_cmd.cdw0 = 0x01 | ((uint32_t)isq_cid << 16);
+  isq_cmd.cdw0 = 0x01;
   isq_cmd.prp1 = io_q.sq_phys;
   isq_cmd.cdw10 = io_q.qid | ((uint32_t)(io_q.size - 1) << 16);
   isq_cmd.cdw11 = 1 | ((uint32_t)io_q.qid << 16);
   
-  admin_q.pending[isq_cid].buffer_phys = isq_cmd.prp1;
-  admin_q.pending[isq_cid].buffer_virt = (uint64_t)io_q.cq;
-  admin_q.pending[isq_cid].sq_index = admin_q.sq_tail;
-  admin_q.pending[isq_cid].active = true;
-
-  nvme_submit(&admin_q, &isq_cmd);
+  nvme_submit(&admin_q, &isq_cmd, io_q.sq);
   
   nvme_cqe_t isq_cqe;
   uint8_t *isq_buffer;
@@ -555,6 +501,6 @@ void _start(void) {
   }
 
   uprintf("NVMED: First 8 bytes of first block: %d\n", *buf);
-
+  
   sys_exit(0);
 }

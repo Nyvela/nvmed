@@ -34,7 +34,8 @@ typedef struct nvme_cqe {
 } nvme_cqe_t;
 
 typedef struct nvme_cmd_ctx {
-  uint64_t buffer_virt, buffer_phys;
+  void* buffer_virt;
+  uint64_t buffer_phys;
   uint16_t sq_index;
   bool active;
 } nvme_cmd_ctx_t;
@@ -70,5 +71,7 @@ uint32_t encode_cdw0(uint8_t opcode, uint8_t fused, uint8_t data_pointer_type, u
 
 bool create_admin_sq(nvme_queue_t *sq);
 bool create_admin_cq(nvme_queue_t *cq);
+
+int32_t nvme_alloc_cid(nvme_queue_t* queue);
 
 #endif // NVMED_QUEUE_H
