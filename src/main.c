@@ -46,6 +46,7 @@ bool nvme_submit(nvme_queue_t *queue, nvme_sqe_t* cmd, void* buffer_virt) {
   queue->sq_tail = (queue->sq_tail + 1) % queue->size;
   
   nvme_write32((void*)USER_MMIO_MIN, queue->sq_doorbell, queue->sq_tail);
+  return true;
 }
 
 bool nvme_poll(nvme_queue_t *queue, nvme_cqe_t* result, uint8_t** buffer) {
@@ -76,6 +77,7 @@ bool nvme_poll(nvme_queue_t *queue, nvme_cqe_t* result, uint8_t** buffer) {
   nvme_write32((void*)USER_MMIO_MIN, queue->cq_doorbell, queue->cq_head);
  
   *buffer = (uint8_t*)queue->pending[result->cmdid].buffer_virt;
+  queue->pending[result->cmdid].active = false;
   return true;
 }
 
@@ -96,13 +98,6 @@ bool nvme_block_read(void* buffer, uint64_t lba) {
 
   nvme_sqe_t cmd = {0};
 
-  int32_t cid = nvme_alloc_cid(&io_q);
-
-  if (cid == -1) {
-    uprintf("NVMED: Failed to allocate CID for Read command.\n");
-    return false;
-  }
-
   uint64_t page = sys_dma_alloc_page(&cmd.prp1);
 
   if (!page) {
@@ -110,7 +105,7 @@ bool nvme_block_read(void* buffer, uint64_t lba) {
     return false;
   }
 
-  cmd.cdw0 = 0x02 | ((uint32_t)cid << 16);
+  cmd.cdw0 = 0x02;
   cmd.nsid = 1;
 
   cmd.cdw10 = (uint32_t)lba; // LBA, lower 32 bits
@@ -130,6 +125,51 @@ bool nvme_block_read(void* buffer, uint64_t lba) {
 
   umemcpy(buffer, buf, ns.block_size);
   sys_dma_free_page((void*)page);
+
+  return true;
+}
+
+bool nvme_block_write(void* buffer, uint64_t lba) {
+  if (lba >= ns.block_count)
+    return false;
+
+  nvme_sqe_t cmd = {0};
+  
+  uint64_t page = sys_dma_alloc_page(&cmd.prp1);
+  
+  if (!page) {
+    uprintf("NVMED: Failed to allocate DMA-accessible buffer for Write command.\n");
+    return false;
+  }
+
+  umemcpy((void*)page, buffer, ns.block_size);
+
+  cmd.cdw0 = 0x1; // Write
+  cmd.nsid = 1; // Namespace ID
+  cmd.prp2 = 0; // Single page-aligned DMA page
+  cmd.cdw10 = (uint32_t)lba;
+  cmd.cdw11 = (uint32_t)(lba >> 32);
+  cmd.cdw12 = 0; // 1 block
+  
+  // Basic Write
+  cmd.cdw13 = 0;
+  cmd.cdw14 = 0;
+  cmd.cdw15 = 0;
+
+  if (!nvme_submit(&io_q, &cmd, (void*)page)) {
+    uprintf("NVMED: Failed to submit Write command.\n");
+    sys_dma_free_page((void*)page);
+    return false;
+  }
+
+  nvme_cqe_t cqe;
+  uint8_t* buf;
+
+  if (!nvme_poll(&io_q, &cqe, &buf)) {
+    uprintf("NVMED: Failed to execute Write command.\n");
+    sys_dma_free_page((void*)page);
+    return false;
+  }
 
   return true;
 }
@@ -317,7 +357,11 @@ void _start(void) {
 
   cmd.cdw10 = 1; // Identify Controller
   
-  nvme_submit(&admin_q, &cmd, (void*)cmd_prp1_virt);
+  if (!nvme_submit(&admin_q, &cmd, (void*)cmd_prp1_virt)) {
+    uprintf("NVMED: Failed to submit Identify Controller command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
    
   uprintf("NVMED: Rang doorbell...\n");
   
@@ -325,7 +369,7 @@ void _start(void) {
   uint8_t* identify;
 
   if (!nvme_poll(&admin_q, &i_cqe, &identify)) {
-    uprintf("NVMED: Failed to execute Identify command.\n");
+    uprintf("NVMED: Failed to execute Identify Controller command.\n");
     // TODO: cleanup
     sys_exit(1);
   }
@@ -359,7 +403,12 @@ void _start(void) {
   n_cmd.prp1 = n_cmd_prp1_phys;
   n_cmd.cdw10 = 0; // Identify Namespace
   
-  nvme_submit(&admin_q, &n_cmd, (void*)n_cmd_prp1_virt);
+  if (!nvme_submit(&admin_q, &n_cmd, (void*)n_cmd_prp1_virt)) {
+    uprintf("NVMED: Failed to submit Identify Namespace command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+  
   nvme_cqe_t n_cqe;
   uint8_t* namespace;
 
@@ -404,7 +453,11 @@ void _start(void) {
   sf_cmd.cdw10 = 0x07;
   sf_cmd.cdw11 = 0;
 
-  nvme_submit(&admin_q, &sf_cmd, NULL);
+  if (!nvme_submit(&admin_q, &sf_cmd, NULL)) {
+    uprintf("NVMED: Failed to submit Set Features command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
 
   nvme_cqe_t sf_cqe;
   uint8_t* sf_buf; // NULL
@@ -450,7 +503,11 @@ void _start(void) {
   icq_cmd.cdw10 = io_q.qid | ((uint32_t)(io_q.size - 1) << 16);
   icq_cmd.cdw11 = 1;
   
-  nvme_submit(&admin_q, &icq_cmd, io_q.cq);
+  if (!nvme_submit(&admin_q, &icq_cmd, io_q.cq)) {
+    uprintf("Failed to submit Create I/O Completition Queue command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
   
   nvme_cqe_t icq_cqe;
   uint8_t *icq_buffer;
@@ -470,7 +527,11 @@ void _start(void) {
   isq_cmd.cdw10 = io_q.qid | ((uint32_t)(io_q.size - 1) << 16);
   isq_cmd.cdw11 = 1 | ((uint32_t)io_q.qid << 16);
   
-  nvme_submit(&admin_q, &isq_cmd, io_q.sq);
+  if (!nvme_submit(&admin_q, &isq_cmd, io_q.sq)) {
+    uprintf("Failed to submit Create I/O Submission Queue command.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
   
   nvme_cqe_t isq_cqe;
   uint8_t *isq_buffer;
@@ -486,7 +547,7 @@ void _start(void) {
   io_q.sq_doorbell = NVME_REG_DBS + (2 * io_q.qid) * db_stride;
   io_q.cq_doorbell = NVME_REG_DBS + (2 * io_q.qid + 1) * db_stride;
   
-  uint64_t* buf = malloc(ns.block_size);
+  void* buf = malloc(ns.block_size);
 
   if (!buf) {
     uprintf("NVMED: Failed to allocate buffer for block read.\n");
@@ -500,7 +561,23 @@ void _start(void) {
     sys_exit(1);
   }
 
-  uprintf("NVMED: First 8 bytes of first block: %d\n", *buf);
+  uprintf("NVMED: First 8 bytes of first block: %d\n", *(uint64_t*)buf);
+  
+  umemcpy(buf, "Hello", 6);
+
+  if (!nvme_block_write(buf, 1)) {
+    uprintf("NVMED: Failed to write at LBA:1.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  if (!nvme_block_read(buf, 1)) {
+    uprintf("NVMED: Failed to read at LBA:1.\n");
+    // TODO: cleanup
+    sys_exit(1);
+  }
+
+  uprintf("NVMED: Data of block at LBA:1: %s\n", (char*)buf);
   
   sys_exit(0);
 }
