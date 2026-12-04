@@ -185,18 +185,8 @@ void _start(void) {
   
   npcid_tid_q.path[0] = '\0';
   umemcpy(npcid_tid_q.path, "/bin/npcid", sizeof("/bin/npcid"));
-
-  sys_ipc_send(1, &npcid_tid_q, sizeof(ipc_nyvd_query_t));
   
-  while (true) {
-    int64_t read = sys_ipc_poll(&npcid_tid, sizeof(uint64_t), NULL);
-
-    if (read < sizeof(uint64_t)) {
-      continue;
-    }
-
-    break;
-  }
+  uipc_request(1, &npcid_tid_q, sizeof(ipc_nyvd_query_t), &npcid_tid, sizeof(uint64_t), NULL);
 
   ipc_npcid_query_t nvme_query = (ipc_npcid_query_t){
     .func = NPCID_GET_DEVICE,
@@ -206,21 +196,11 @@ void _start(void) {
       }
     }
   };
-
-  sys_ipc_send(npcid_tid, &nvme_query, sizeof(ipc_npcid_query_t));
-  
+ 
   pci_device_t dev; 
 
-  while (true) {
-    int64_t read = sys_ipc_poll(&dev, sizeof(pci_device_t), NULL);
-
-    if (read < sizeof(pci_device_t)) {
-      continue;
-    }
-
-    break;
-  }
-
+  uipc_request(npcid_tid, &nvme_query, sizeof(ipc_npcid_query_t), &dev, sizeof(pci_device_t), NULL);
+ 
   if (dev.base_class != 0x1 || dev.sub_class != 0x8 || dev.prog_if != 0x2) {
     uprintf("\nNVMED: Invalid device.\n");
     sys_exit(1);
@@ -235,19 +215,9 @@ void _start(void) {
     }
   };
 
-  sys_ipc_send(npcid_tid, &bar_query, sizeof(ipc_npcid_query_t));
-
   uint64_t bar_addr;
 
-  while (true) {
-    int64_t read = sys_ipc_poll(&bar_addr, sizeof(uint64_t), NULL);
-
-    if (read < sizeof(uint64_t)) {
-      continue;
-    }
-
-    break;
-  }
+  uipc_request(npcid_tid, &bar_query, sizeof(ipc_npcid_query_t), &bar_addr, sizeof(uint64_t), NULL);
 
   if (!bar_addr) {
     uprintf("\nNVMED: Invalid BAR address.\n");
