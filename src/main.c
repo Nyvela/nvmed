@@ -27,7 +27,7 @@ uint64_t nvme_read64(volatile void* base, uint32_t offset) {
 }
 
 bool nvme_submit(nvme_queue_t *queue, nvme_sqe_t* cmd, void* buffer_virt) { 
-  int32_t cid = nvme_alloc_cid(&admin_q);
+  int32_t cid = nvme_alloc_cid(queue);
 
   if (cid == -1) {
     uprintf("NVMED: Failed to allocate CID @ nvme_submit.\n");
@@ -112,7 +112,11 @@ bool nvme_block_read(void* buffer, uint64_t lba) {
   cmd.cdw11 = (uint32_t)(lba >> 32); // LBA, upper 32 bits
   cmd.cdw12 = 0; // one block
   
-  nvme_submit(&io_q, &cmd, (void*)page);
+  if (!nvme_submit(&io_q, &cmd, (void*)page)) {
+    uprintf("NVMED: Failed to submit Read command.\n");
+    sys_dma_free_page((void*)page);
+    return false;
+  }
 
   nvme_cqe_t cqe;
   uint8_t *buf;
@@ -170,6 +174,8 @@ bool nvme_block_write(void* buffer, uint64_t lba) {
     sys_dma_free_page((void*)page);
     return false;
   }
+
+  sys_dma_free_page((void*)page);
 
   return true;
 }
