@@ -183,16 +183,7 @@ bool nvme_block_write(void* buffer, uint64_t lba) {
 void _start(void) {
   malloc_init();
 
-  uint64_t npcid_tid = 0;
-
-  ipc_nyvd_query_t npcid_tid_q = (ipc_nyvd_query_t){
-    .func = GET_TID
-  };
-  
-  npcid_tid_q.path[0] = '\0';
-  umemcpy(npcid_tid_q.path, "/bin/npcid", sizeof("/bin/npcid"));
-  
-  uipc_request(1, &npcid_tid_q, sizeof(ipc_nyvd_query_t), &npcid_tid, sizeof(uint64_t), NULL);
+  uint64_t npcid_tid = nyvd_get_tid("/bin/npcid");
 
   ipc_npcid_query_t nvme_query = (ipc_npcid_query_t){
     .func = NPCID_GET_DEVICE,
