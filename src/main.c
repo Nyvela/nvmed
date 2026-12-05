@@ -3,6 +3,7 @@
 #include <nyvd/query.h>
 
 #include "../include/queue.h"
+#include "../include/nvmed/query.h"
 
 static nvme_queue_t admin_q;
 static nvme_queue_t io_q;
@@ -178,6 +179,21 @@ bool nvme_block_write(void* buffer, uint64_t lba) {
   sys_dma_free_page((void*)page);
 
   return true;
+}
+
+
+void ipc_read_block(void* buffer, uint64_t lba, uint64_t sender) {
+  bool succ = nvme_block_read(buffer, lba);
+  sys_ipc_send(sender, &succ, sizeof(bool));
+}
+
+void ipc_write_block(void* buffer, uint64_t lba, uint64_t sender) {
+  bool succ = nvme_block_write(buffer, lba);
+  sys_ipc_send(sender, &succ, sizeof(bool));
+}
+
+void ipc_get_block_size(uint64_t sender) {
+  sys_ipc_send(sender, &ns.block_size, sizeof(uint64_t));
 }
 
 void _start(void) {
@@ -545,6 +561,35 @@ void _start(void) {
   }
 
   uprintf("NVMED: Data of block at LBA:1: %s\n", (char*)buf);
+  uprintf("NVMED: Started accepting IPC requests.\n");
   
+  ipc_nvmed_query_t query = {0};
+  uint64_t sender = 0;
+
+  while (true) {
+    int64_t read = sys_ipc_poll(&query, sizeof(ipc_nvmed_query_t), &sender);
+
+    if (read != sizeof(ipc_nvmed_query_t)) {
+      continue;
+    }
+
+    switch (query.func) {
+      case READ_BLOCK:
+        ipc_read_block(query.buffer, query.lba, sender);
+        break;
+
+      case WRITE_BLOCK:
+        ipc_write_block(query.buffer, query.lba, sender);
+        break;
+      
+      case GET_BLOCK_SIZE:
+        ipc_get_block_size(sender);
+        break;
+
+      default:
+        break; 
+    }
+  }
+
   sys_exit(0);
 }
