@@ -93,29 +93,23 @@ int32_t nvme_alloc_cid(nvme_queue_t* queue) {
   return -1;
 }
 
-bool nvme_block_read(void* buffer, uint64_t lba) {
+bool nvme_block_read_no_alloc(uint64_t buffer_phys, uint64_t buffer_virt, uint64_t lba) {
   if (lba >= ns.block_count)
     return false;
 
   nvme_sqe_t cmd = {0};
 
-  uint64_t page = sys_dma_alloc_page(&cmd.prp1);
-
-  if (!page) {
-    uprintf("NVMED: Failed to allocate DMA-accessible buffer for Read command.\n");
-    return false;
-  }
-
   cmd.cdw0 = 0x02;
   cmd.nsid = 1;
+
+  cmd.prp1 = buffer_phys;
 
   cmd.cdw10 = (uint32_t)lba; // LBA, lower 32 bits
   cmd.cdw11 = (uint32_t)(lba >> 32); // LBA, upper 32 bits
   cmd.cdw12 = 0; // one block
   
-  if (!nvme_submit(&io_q, &cmd, (void*)page)) {
+  if (!nvme_submit(&io_q, &cmd, (void*)buffer_virt)) {
     uprintf("NVMED: Failed to submit Read command.\n");
-    sys_dma_free_page((void*)page);
     return false;
   }
 
@@ -124,31 +118,35 @@ bool nvme_block_read(void* buffer, uint64_t lba) {
 
   if (!nvme_poll(&io_q, &cqe, &buf)) {
     uprintf("NVMED: Failed to execute Read command.\n");
-    sys_dma_free_page((void*)page);
     return false;
   }
-
-  umemcpy(buffer, buf, ns.block_size);
-  sys_dma_free_page((void*)page);
 
   return true;
 }
 
-bool nvme_block_write(void* buffer, uint64_t lba) {
+bool nvme_block_read(void* buffer, uint64_t lba) {
+  uint64_t phys = 0;
+  uint64_t virt = sys_dma_alloc_page(&phys);
+
+  if (!virt) {
+    uprintf("NVMED: Failed to allocate DMA-accessible buffer for Read command.\n");
+    return false;
+  }
+  
+  bool succ = nvme_block_read_no_alloc(phys, virt, lba);
+  
+  umemcpy(buffer, (void*)virt, ns.block_size);
+  sys_dma_free_page((void*)virt);
+
+  return succ;
+}
+
+bool nvme_block_write_no_alloc(uint64_t buffer_phys, uint64_t buffer_virt, uint64_t lba) {
   if (lba >= ns.block_count)
     return false;
 
   nvme_sqe_t cmd = {0};
   
-  uint64_t page = sys_dma_alloc_page(&cmd.prp1);
-  
-  if (!page) {
-    uprintf("NVMED: Failed to allocate DMA-accessible buffer for Write command.\n");
-    return false;
-  }
-
-  umemcpy((void*)page, buffer, ns.block_size);
-
   cmd.cdw0 = 0x1; // Write
   cmd.nsid = 1; // Namespace ID
   cmd.prp2 = 0; // Single page-aligned DMA page
@@ -156,14 +154,15 @@ bool nvme_block_write(void* buffer, uint64_t lba) {
   cmd.cdw11 = (uint32_t)(lba >> 32);
   cmd.cdw12 = 0; // 1 block
   
+  cmd.prp1 = buffer_phys;
+  
   // Basic Write
   cmd.cdw13 = 0;
   cmd.cdw14 = 0;
   cmd.cdw15 = 0;
 
-  if (!nvme_submit(&io_q, &cmd, (void*)page)) {
+  if (!nvme_submit(&io_q, &cmd, (void*)buffer_virt)) {
     uprintf("NVMED: Failed to submit Write command.\n");
-    sys_dma_free_page((void*)page);
     return false;
   }
 
@@ -172,28 +171,46 @@ bool nvme_block_write(void* buffer, uint64_t lba) {
 
   if (!nvme_poll(&io_q, &cqe, &buf)) {
     uprintf("NVMED: Failed to execute Write command.\n");
-    sys_dma_free_page((void*)page);
     return false;
   }
-
-  sys_dma_free_page((void*)page);
 
   return true;
 }
 
+bool nvme_block_write(void* buffer, uint64_t lba) {
+  uint64_t phys = 0;
+  uint64_t virt = sys_dma_alloc_page(&phys);
 
-void ipc_read_block(void* buffer, uint64_t lba, uint64_t sender) {
-  bool succ = nvme_block_read(buffer, lba);
+  if (!virt) {
+    uprintf("NVMED: Failed to allocate DMA-accessible buffer for Write command.\n");
+    return false;
+  }
+  
+  bool succ = nvme_block_write_no_alloc(phys, virt, lba);
+  
+  umemcpy(buffer, (void*)virt, ns.block_size);
+  sys_dma_free_page((void*)virt);
+
+  return succ;
+}
+
+
+void ipc_read_block(uint64_t buffer_phys, uint64_t buffer_virt, uint64_t lba, uint64_t sender) {
+  bool succ = nvme_block_read_no_alloc(buffer_phys, buffer_virt, lba);
   sys_ipc_send(sender, &succ, sizeof(bool));
 }
 
-void ipc_write_block(void* buffer, uint64_t lba, uint64_t sender) {
-  bool succ = nvme_block_write(buffer, lba);
+void ipc_write_block(uint64_t buffer_phys, uint64_t buffer_virt, uint64_t lba, uint64_t sender) {
+  bool succ = nvme_block_write_no_alloc(buffer_phys, buffer_virt, lba);
   sys_ipc_send(sender, &succ, sizeof(bool));
 }
 
 void ipc_get_block_size(uint64_t sender) {
   sys_ipc_send(sender, &ns.block_size, sizeof(uint64_t));
+}
+
+void ipc_get_block_count(uint64_t sender) {
+  sys_ipc_send(sender, &ns.block_count, sizeof(uint64_t));
 }
 
 void _start(void) {
@@ -530,37 +547,6 @@ void _start(void) {
   io_q.sq_doorbell = NVME_REG_DBS + (2 * io_q.qid) * db_stride;
   io_q.cq_doorbell = NVME_REG_DBS + (2 * io_q.qid + 1) * db_stride;
   
-  void* buf = malloc(ns.block_size);
-
-  if (!buf) {
-    uprintf("NVMED: Failed to allocate buffer for block read.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-
-  if (!nvme_block_read(buf, 0)) {
-    uprintf("NVMED: Failed to read first block.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-
-  uprintf("NVMED: First 8 bytes of first block: %d\n", *(uint64_t*)buf);
-  
-  umemcpy(buf, "Hello", 6);
-
-  if (!nvme_block_write(buf, 1)) {
-    uprintf("NVMED: Failed to write at LBA:1.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-
-  if (!nvme_block_read(buf, 1)) {
-    uprintf("NVMED: Failed to read at LBA:1.\n");
-    // TODO: cleanup
-    sys_exit(1);
-  }
-
-  uprintf("NVMED: Data of block at LBA:1: %s\n", (char*)buf);
   uprintf("NVMED: Started accepting IPC requests.\n");
   
   ipc_nvmed_query_t query = {0};
@@ -575,15 +561,19 @@ void _start(void) {
 
     switch (query.func) {
       case READ_BLOCK:
-        ipc_read_block(query.buffer, query.lba, sender);
+        ipc_read_block(query.buffer_phys, query.buffer_virt, query.lba, sender);
         break;
 
       case WRITE_BLOCK:
-        ipc_write_block(query.buffer, query.lba, sender);
+        ipc_write_block(query.buffer_phys, query.buffer_virt, query.lba, sender);
         break;
       
       case GET_BLOCK_SIZE:
         ipc_get_block_size(sender);
+        break;
+
+      case GET_BLOCK_COUNT:
+        ipc_get_block_count(sender);
         break;
 
       default:
